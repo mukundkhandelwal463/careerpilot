@@ -8,7 +8,9 @@ pandas
 scikit-learn
 pdfplumber
 python-docx
+python-pptx
 PyPDF2
+faiss-cpu
 google-generativeai
 python-dotenv
 fpdf2

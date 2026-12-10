@@ -96,7 +96,7 @@
   --radius-md: var(--radius);
 }
 
-* {
+*:not(.katex):not(.katex *):not(code):not(pre) {
   font-family: var(--font-sans);
 }
 

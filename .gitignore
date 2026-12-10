@@ -16,6 +16,7 @@ __pycache__/
 
 # Data & Large Index files
 /data/
+backend/data/
 *.data
 !client/src/data/
 
@@ -45,6 +46,7 @@ server_stdout.log
 # Uploaded Files & Generated Documents
 backend/downloads/
 backend/media/
+backend/rag_vectordb/
 uploads/
 downloads/
 

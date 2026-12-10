@@ -39,6 +39,14 @@ urlpatterns = [
     path('results/download-complete-report', views.download_complete_report_api, name='download_complete_report_api'),
     path('results/download-complete-report.pdf', views.download_complete_report_api, name='download_complete_report_pdf'),
 
+    # Study Notes RAG & Summarization
+    path('notes-rag/status', views.notes_rag_status, name='notes_rag_status'),
+    path('notes-rag/upload', views.notes_rag_upload, name='notes_rag_upload'),
+    path('notes-rag/ask', views.notes_rag_ask, name='notes_rag_ask'),
+    path('notes-rag/summarize', views.notes_rag_summarize, name='notes_rag_summarize'),
+    path('notes-rag/clear', views.notes_rag_clear, name='notes_rag_clear'),
+    path('notes-rag/feedback', views.notes_rag_feedback, name='notes_rag_feedback'),
+
     # Downloads / Standalone
     path('download-docx', views.download_docx_api, name='download_docx_api'),
     path('build-resume', views.build_resume_standalone, name='build_resume_standalone'),

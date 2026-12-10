@@ -83,6 +83,14 @@ def _rapidapi_error_message(exc):
     return str(exc)
 
 
+def _safe_iso(val):
+    if val is None:
+        return None
+    if hasattr(val, "isoformat"):
+        return val.isoformat()
+    return str(val)
+
+
 def _get_request_user(request):
     user = getattr(request, 'user', None)
     if user and user.is_authenticated:
@@ -1954,15 +1962,16 @@ def start_interview(request):
         else:
             resume_text = request.data.get("resume_text", "").strip()
 
+        topic = (request.data.get("topic") or (request.POST.get("topic") if hasattr(request, "POST") else "") or "").strip()
         interview_type = request.data.get("interview_type", "technical").strip().lower()
         if interview_type not in ["technical", "hr"]:
             interview_type = "technical"
 
-        if not resume_text:
-            return JsonResponse({"success": False, "error": "Please upload a resume file or provide resume text."}, status=400)
+        if not resume_text and not topic:
+            return JsonResponse({"success": False, "error": "Please upload a resume file, enter an interview topic, or provide resume text."}, status=400)
 
-        questions = generate_interview_questions(resume_text, interview_type=interview_type)
-        return JsonResponse({"success": True, "questions": questions, "interview_type": interview_type})
+        questions = generate_interview_questions(resume_text, interview_type=interview_type, topic=topic)
+        return JsonResponse({"success": True, "questions": questions, "interview_type": interview_type, "topic": topic})
     except Exception as exc:
         traceback.print_exc()
         return JsonResponse({"success": False, "error": str(exc)}, status=500)
@@ -2413,7 +2422,7 @@ def get_results_api(request):
                 "score": x.score,
                 "feedback": x.feedback,
                 "transcript": x.transcript,
-                "created_at": x.created_at.isoformat()
+                "created_at": _safe_iso(x.created_at)
             })
 
         tests = []
@@ -2429,7 +2438,7 @@ def get_results_api(request):
                 "coding_easy_score": x.coding_easy_score,
                 "coding_hard_score": x.coding_hard_score,
                 "details": x.details,
-                "created_at": x.created_at.isoformat()
+                "created_at": _safe_iso(x.created_at)
             })
 
         return JsonResponse({
@@ -3203,7 +3212,7 @@ def list_or_create_resumes(request):
                 "ats_score": r.ats_score,
                 "category": r.category,
                 "resume_json": r.resume_json,
-                "created_at": r.created_at.isoformat() if r.created_at else None
+                "created_at": _safe_iso(r.created_at)
             })
         return JsonResponse({"success": True, "resumes": resumes_list})
 
@@ -3250,7 +3259,7 @@ def get_or_delete_resume(request, resume_id):
             "ats_score": resume_obj.ats_score,
             "category": resume_obj.category,
             "resume_json": resume_obj.resume_json,
-            "created_at": resume_obj.created_at.isoformat() if resume_obj.created_at else None
+            "created_at": _safe_iso(resume_obj.created_at)
         }
     })
 
@@ -3316,6 +3325,133 @@ def notify_overdue_tasks(request):
         return JsonResponse({"success": True, "message": f"5 PM reminder email sent successfully to {user_email}"})
     except Exception as exc:
         import traceback
+        traceback.print_exc()
+        return JsonResponse({"success": False, "error": str(exc)}, status=500)
+
+
+# ── Study Notes RAG & Summarizer Endpoints ────────────────────────────────────
+
+def _get_rag_workspace_id(request):
+    user = getattr(request, 'user', None)
+    if user and getattr(user, 'is_authenticated', False):
+        return f"user_{user.id}"
+    ws = None
+    if hasattr(request, 'GET'):
+        ws = request.GET.get('workspace_id')
+    if not ws and hasattr(request, 'POST'):
+        ws = request.POST.get('workspace_id')
+    if not ws and hasattr(request, 'data') and isinstance(request.data, dict):
+        ws = request.data.get('workspace_id')
+    return ws or "default_workspace"
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def notes_rag_status(request):
+    from rag_service import LocalVectorStore, list_local_models, get_rl_policy, DEFAULT_LOCAL_MODEL
+    ws_id = _get_rag_workspace_id(request)
+    store = LocalVectorStore(ws_id)
+    models = list_local_models()
+    policy = get_rl_policy(ws_id)
+    return JsonResponse({
+        "success": True,
+        "workspace_id": ws_id,
+        "status": store.get_status(),
+        "local_models": models,
+        "default_model": DEFAULT_LOCAL_MODEL if (not models or DEFAULT_LOCAL_MODEL in models) else models[0],
+        "ollama_connected": len(models) > 0,
+        "rl_stats": {
+            "positive_count": policy.get("positive_count", 0),
+            "negative_count": policy.get("negative_count", 0),
+            "total_feedback": policy.get("total_feedback", 0),
+        },
+    })
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def notes_rag_upload(request):
+    from rag_service import ingest_files
+    ws_id = _get_rag_workspace_id(request)
+    files = request.FILES.getlist('files')
+    if not files and 'file' in request.FILES:
+        files = [request.FILES['file']]
+    if not files:
+        return JsonResponse({"success": False, "error": "Please upload at least one PDF, PPTX, DOCX, TXT, or folder."}, status=400)
+
+    paths = request.POST.getlist('paths') if hasattr(request, 'POST') else []
+    try:
+        result = ingest_files(ws_id, files, paths)
+        return JsonResponse({"success": True, "workspace_id": ws_id, **result})
+    except Exception as exc:
+        traceback.print_exc()
+        return JsonResponse({"success": False, "error": str(exc)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def notes_rag_ask(request):
+    from rag_service import ask_notes
+    ws_id = _get_rag_workspace_id(request)
+    data = request.data if isinstance(request.data, dict) else {}
+    question = (data.get('question') or '').strip()
+    model = data.get('model') or None
+    target_source = data.get('source') or None
+    history = data.get('history') if isinstance(data.get('history'), list) else None
+
+    if not question:
+        return JsonResponse({"success": False, "error": "Question is required."}, status=400)
+
+    try:
+        result = ask_notes(ws_id, question, model=model, target_source=target_source, history=history)
+        return JsonResponse({"success": True, **result})
+    except Exception as exc:
+        traceback.print_exc()
+        return JsonResponse({"success": False, "error": str(exc)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def notes_rag_summarize(request):
+    from rag_service import summarize_notes
+    ws_id = _get_rag_workspace_id(request)
+    data = request.data if isinstance(request.data, dict) else {}
+    model = data.get('model') or None
+    target_source = data.get('source') or None
+    style = data.get('style') or 'structured'
+
+    try:
+        result = summarize_notes(ws_id, model=model, target_source=target_source, summary_style=style)
+        return JsonResponse(result)
+    except Exception as exc:
+        traceback.print_exc()
+        return JsonResponse({"success": False, "error": str(exc)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def notes_rag_clear(request):
+    from rag_service import LocalVectorStore
+    ws_id = _get_rag_workspace_id(request)
+    data = request.data if isinstance(request.data, dict) else {}
+    source_name = data.get('source') or None
+    status = LocalVectorStore(ws_id).clear(source_name=source_name)
+    return JsonResponse({"success": True, "status": status})
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def notes_rag_feedback(request):
+    from rag_service import record_rl_feedback
+    ws_id = _get_rag_workspace_id(request)
+    data = request.data if isinstance(request.data, dict) else {}
+    reward = data.get('reward', 1)
+    chunk_ids = data.get('chunk_ids') if isinstance(data.get('chunk_ids'), list) else []
+    answer_length = int(data.get('answer_length') or 0)
+    try:
+        rl_stats = record_rl_feedback(ws_id, reward=reward, chunk_ids=chunk_ids, answer_length=answer_length)
+        return JsonResponse({"success": True, "rl_stats": rl_stats})
+    except Exception as exc:
         traceback.print_exc()
         return JsonResponse({"success": False, "error": str(exc)}, status=500)
 
@@ -3413,6 +3549,133 @@ def export_user_data_api(request):
         )
     except Exception as exc:
         import traceback
+        traceback.print_exc()
+        return JsonResponse({"success": False, "error": str(exc)}, status=500)
+
+
+# ── Study Notes RAG & Summarizer Endpoints ────────────────────────────────────
+
+def _get_rag_workspace_id(request):
+    user = getattr(request, 'user', None)
+    if user and getattr(user, 'is_authenticated', False):
+        return f"user_{user.id}"
+    ws = None
+    if hasattr(request, 'GET'):
+        ws = request.GET.get('workspace_id')
+    if not ws and hasattr(request, 'POST'):
+        ws = request.POST.get('workspace_id')
+    if not ws and hasattr(request, 'data') and isinstance(request.data, dict):
+        ws = request.data.get('workspace_id')
+    return ws or "default_workspace"
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def notes_rag_status(request):
+    from rag_service import LocalVectorStore, list_local_models, get_rl_policy, DEFAULT_LOCAL_MODEL
+    ws_id = _get_rag_workspace_id(request)
+    store = LocalVectorStore(ws_id)
+    models = list_local_models()
+    policy = get_rl_policy(ws_id)
+    return JsonResponse({
+        "success": True,
+        "workspace_id": ws_id,
+        "status": store.get_status(),
+        "local_models": models,
+        "default_model": DEFAULT_LOCAL_MODEL if (not models or DEFAULT_LOCAL_MODEL in models) else models[0],
+        "ollama_connected": len(models) > 0,
+        "rl_stats": {
+            "positive_count": policy.get("positive_count", 0),
+            "negative_count": policy.get("negative_count", 0),
+            "total_feedback": policy.get("total_feedback", 0),
+        },
+    })
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def notes_rag_upload(request):
+    from rag_service import ingest_files
+    ws_id = _get_rag_workspace_id(request)
+    files = request.FILES.getlist('files')
+    if not files and 'file' in request.FILES:
+        files = [request.FILES['file']]
+    if not files:
+        return JsonResponse({"success": False, "error": "Please upload at least one PDF, PPTX, DOCX, TXT, or folder."}, status=400)
+
+    paths = request.POST.getlist('paths') if hasattr(request, 'POST') else []
+    try:
+        result = ingest_files(ws_id, files, paths)
+        return JsonResponse({"success": True, "workspace_id": ws_id, **result})
+    except Exception as exc:
+        traceback.print_exc()
+        return JsonResponse({"success": False, "error": str(exc)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def notes_rag_ask(request):
+    from rag_service import ask_notes
+    ws_id = _get_rag_workspace_id(request)
+    data = request.data if isinstance(request.data, dict) else {}
+    question = (data.get('question') or '').strip()
+    model = data.get('model') or None
+    target_source = data.get('source') or None
+    history = data.get('history') if isinstance(data.get('history'), list) else None
+
+    if not question:
+        return JsonResponse({"success": False, "error": "Question is required."}, status=400)
+
+    try:
+        result = ask_notes(ws_id, question, model=model, target_source=target_source, history=history)
+        return JsonResponse({"success": True, **result})
+    except Exception as exc:
+        traceback.print_exc()
+        return JsonResponse({"success": False, "error": str(exc)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def notes_rag_summarize(request):
+    from rag_service import summarize_notes
+    ws_id = _get_rag_workspace_id(request)
+    data = request.data if isinstance(request.data, dict) else {}
+    model = data.get('model') or None
+    target_source = data.get('source') or None
+    style = data.get('style') or 'structured'
+
+    try:
+        result = summarize_notes(ws_id, model=model, target_source=target_source, summary_style=style)
+        return JsonResponse(result)
+    except Exception as exc:
+        traceback.print_exc()
+        return JsonResponse({"success": False, "error": str(exc)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def notes_rag_clear(request):
+    from rag_service import LocalVectorStore
+    ws_id = _get_rag_workspace_id(request)
+    data = request.data if isinstance(request.data, dict) else {}
+    source_name = data.get('source') or None
+    status = LocalVectorStore(ws_id).clear(source_name=source_name)
+    return JsonResponse({"success": True, "status": status})
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def notes_rag_feedback(request):
+    from rag_service import record_rl_feedback
+    ws_id = _get_rag_workspace_id(request)
+    data = request.data if isinstance(request.data, dict) else {}
+    reward = data.get('reward', 1)
+    chunk_ids = data.get('chunk_ids') if isinstance(data.get('chunk_ids'), list) else []
+    answer_length = int(data.get('answer_length') or 0)
+    try:
+        rl_stats = record_rl_feedback(ws_id, reward=reward, chunk_ids=chunk_ids, answer_length=answer_length)
+        return JsonResponse({"success": True, "rl_stats": rl_stats})
+    except Exception as exc:
         traceback.print_exc()
         return JsonResponse({"success": False, "error": str(exc)}, status=500)
 
@@ -3522,6 +3785,133 @@ def export_all_users_data_admin_api(request):
         )
     except Exception as exc:
         import traceback
+        traceback.print_exc()
+        return JsonResponse({"success": False, "error": str(exc)}, status=500)
+
+
+# ── Study Notes RAG & Summarizer Endpoints ────────────────────────────────────
+
+def _get_rag_workspace_id(request):
+    user = getattr(request, 'user', None)
+    if user and getattr(user, 'is_authenticated', False):
+        return f"user_{user.id}"
+    ws = None
+    if hasattr(request, 'GET'):
+        ws = request.GET.get('workspace_id')
+    if not ws and hasattr(request, 'POST'):
+        ws = request.POST.get('workspace_id')
+    if not ws and hasattr(request, 'data') and isinstance(request.data, dict):
+        ws = request.data.get('workspace_id')
+    return ws or "default_workspace"
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def notes_rag_status(request):
+    from rag_service import LocalVectorStore, list_local_models, get_rl_policy, DEFAULT_LOCAL_MODEL
+    ws_id = _get_rag_workspace_id(request)
+    store = LocalVectorStore(ws_id)
+    models = list_local_models()
+    policy = get_rl_policy(ws_id)
+    return JsonResponse({
+        "success": True,
+        "workspace_id": ws_id,
+        "status": store.get_status(),
+        "local_models": models,
+        "default_model": DEFAULT_LOCAL_MODEL if (not models or DEFAULT_LOCAL_MODEL in models) else models[0],
+        "ollama_connected": len(models) > 0,
+        "rl_stats": {
+            "positive_count": policy.get("positive_count", 0),
+            "negative_count": policy.get("negative_count", 0),
+            "total_feedback": policy.get("total_feedback", 0),
+        },
+    })
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def notes_rag_upload(request):
+    from rag_service import ingest_files
+    ws_id = _get_rag_workspace_id(request)
+    files = request.FILES.getlist('files')
+    if not files and 'file' in request.FILES:
+        files = [request.FILES['file']]
+    if not files:
+        return JsonResponse({"success": False, "error": "Please upload at least one PDF, PPTX, DOCX, TXT, or folder."}, status=400)
+
+    paths = request.POST.getlist('paths') if hasattr(request, 'POST') else []
+    try:
+        result = ingest_files(ws_id, files, paths)
+        return JsonResponse({"success": True, "workspace_id": ws_id, **result})
+    except Exception as exc:
+        traceback.print_exc()
+        return JsonResponse({"success": False, "error": str(exc)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def notes_rag_ask(request):
+    from rag_service import ask_notes
+    ws_id = _get_rag_workspace_id(request)
+    data = request.data if isinstance(request.data, dict) else {}
+    question = (data.get('question') or '').strip()
+    model = data.get('model') or None
+    target_source = data.get('source') or None
+    history = data.get('history') if isinstance(data.get('history'), list) else None
+
+    if not question:
+        return JsonResponse({"success": False, "error": "Question is required."}, status=400)
+
+    try:
+        result = ask_notes(ws_id, question, model=model, target_source=target_source, history=history)
+        return JsonResponse({"success": True, **result})
+    except Exception as exc:
+        traceback.print_exc()
+        return JsonResponse({"success": False, "error": str(exc)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def notes_rag_summarize(request):
+    from rag_service import summarize_notes
+    ws_id = _get_rag_workspace_id(request)
+    data = request.data if isinstance(request.data, dict) else {}
+    model = data.get('model') or None
+    target_source = data.get('source') or None
+    style = data.get('style') or 'structured'
+
+    try:
+        result = summarize_notes(ws_id, model=model, target_source=target_source, summary_style=style)
+        return JsonResponse(result)
+    except Exception as exc:
+        traceback.print_exc()
+        return JsonResponse({"success": False, "error": str(exc)}, status=500)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def notes_rag_clear(request):
+    from rag_service import LocalVectorStore
+    ws_id = _get_rag_workspace_id(request)
+    data = request.data if isinstance(request.data, dict) else {}
+    source_name = data.get('source') or None
+    status = LocalVectorStore(ws_id).clear(source_name=source_name)
+    return JsonResponse({"success": True, "status": status})
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def notes_rag_feedback(request):
+    from rag_service import record_rl_feedback
+    ws_id = _get_rag_workspace_id(request)
+    data = request.data if isinstance(request.data, dict) else {}
+    reward = data.get('reward', 1)
+    chunk_ids = data.get('chunk_ids') if isinstance(data.get('chunk_ids'), list) else []
+    answer_length = int(data.get('answer_length') or 0)
+    try:
+        rl_stats = record_rl_feedback(ws_id, reward=reward, chunk_ids=chunk_ids, answer_length=answer_length)
+        return JsonResponse({"success": True, "rl_stats": rl_stats})
+    except Exception as exc:
         traceback.print_exc()
         return JsonResponse({"success": False, "error": str(exc)}, status=500)
 

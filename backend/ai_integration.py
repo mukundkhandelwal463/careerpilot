@@ -1245,12 +1245,88 @@ HR_BASE_FLOW = [
 ]
 
 
-def generate_interview_questions(resume_text="", interview_type="technical"):
+def generate_interview_questions(resume_text="", interview_type="technical", topic=""):
     import random
     is_tech = str(interview_type).lower() != "hr"
+    topic_clean = (topic or "").strip()
     intro_pool = TECHNICAL_INTRO_QUESTIONS if is_tech else HR_INTRO_QUESTIONS
     base_flow = TECHNICAL_BASE_FLOW if is_tech else HR_BASE_FLOW
-    intro_q = random.choice(intro_pool)
+    intro_q = (
+        f"Before we dive into {topic_clean}, please introduce yourself, your journey, and your hands-on experience with {topic_clean}."
+        if topic_clean
+        else random.choice(intro_pool)
+    )
+
+    if topic_clean:
+        if is_tech:
+            prompt = f"""You are formulating a strict 8-question structured Technical Interview focused ONLY on the topic/domain: "{topic_clean}".
+{f"Candidate CV Context (optional): {_clip_text(resume_text, max_chars=1500)}" if resume_text and len(resume_text.strip()) > 30 else ""}
+Follow this mandatory 8-question progression tailored specifically to "{topic_clean}":
+Question 1: Introduction asking the candidate about their background and hands-on work in {topic_clean}.
+Question 2: Core theoretical foundations and fundamental principles of {topic_clean}.
+Question 3: Key architectures, algorithms, models, or design patterns used in {topic_clean}.
+Question 4: Deep dive into data handling, feature/pipeline design, or performance optimization in {topic_clean}.
+Question 5: Debugging a real bottleneck, failure mode, or accuracy/latency issue in a {topic_clean} project.
+Question 6: Evaluation metrics, testing strategies, and validation best practices in {topic_clean}.
+Question 7: Production deployment, scalability, monitoring, and tooling for {topic_clean}.
+Question 8: Real-world system design trade-off or ethical/edge-case scenario in {topic_clean}.
+
+Return a JSON array of 8 objects with keys: 'id' (1-8), 'type' ('Technical'), and 'question' (string)."""
+        else:
+            prompt = f"""You are formulating a strict 8-question HR & Behavioral Interview for a candidate applying in the domain: "{topic_clean}".
+Follow this progression:
+Question 1: Introduction and what motivates their interest in {topic_clean}.
+Question 2: Proudest achievement or project in {topic_clean}.
+Question 3: Resolving a team conflict or disagreement while working on {topic_clean}.
+Question 4: Handling tight deadlines and shifting priorities.
+Question 5: Receiving and acting on constructive feedback.
+Question 6: Explaining complex {topic_clean} ideas to non-technical stakeholders.
+Question 7: A mistake or failure they experienced and what they learned.
+Question 8: Long-term career goals in {topic_clean} and culture fit.
+
+Return a JSON array of 8 objects with keys: 'id' (1-8), 'type' ('HR'), and 'question' (string)."""
+
+        try:
+            raw_response = _generate_with_model_fallback(prompt, timeout_sec=15)
+            cleaned = re.sub(r"```json\s*", "", raw_response)
+            cleaned = re.sub(r"```\s*", "", cleaned).strip()
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, list) and len(parsed) >= 4:
+                formatted = []
+                for idx, q in enumerate(parsed[:8]):
+                    formatted.append({
+                        "id": idx + 1,
+                        "type": "Technical" if is_tech else "HR",
+                        "question": (q.get("question") or "").strip()
+                    })
+                return formatted
+        except Exception as e:
+            print(f"Error generating topic questions via Gemini: {e}")
+
+        # Topic-aware deterministic fallback
+        if is_tech:
+            topic_qs = [
+                intro_q,
+                f"What are the foundational concepts and mathematical or architectural principles behind {topic_clean}?",
+                f"Walk through the end-to-end architecture of a real-world {topic_clean} project you have built or studied.",
+                f"Which core algorithms, models, or frameworks are most critical in {topic_clean}, and how do you choose between them?",
+                f"Describe a challenging bug, performance bottleneck, or accuracy issue you could face in {topic_clean} and how you would debug it.",
+                f"How do you evaluate, benchmark, and validate results in a {topic_clean} system to prevent silent failures?",
+                f"What trade-offs do you consider when deploying and scaling a {topic_clean} solution in production?",
+                f"How do you handle edge cases, data drift, or reliability risks in {topic_clean} applications?",
+            ]
+        else:
+            topic_qs = [
+                intro_q,
+                f"What is your proudest project or milestone related to {topic_clean}, and what made it impactful?",
+                f"Tell me about a time you faced a technical disagreement while working on {topic_clean} and how you resolved it.",
+                f"Describe a high-pressure deadline you handled and how you prioritized tasks.",
+                f"How would you explain a complex {topic_clean} concept to a non-technical client or stakeholder?",
+                f"Share an example of constructive feedback you received and how you applied it.",
+                f"Tell me about a mistake or setback in a project and the key lesson you took away.",
+                f"Where do you see yourself growing in {topic_clean} over the next two years?",
+            ]
+        return [{"id": i + 1, "type": "Technical" if is_tech else "HR", "question": q} for i, q in enumerate(topic_qs)]
 
     if resume_text and len(resume_text.strip()) > 30:
         if is_tech:
@@ -1420,6 +1496,113 @@ def generate_adaptive_follow_up(question_idx, interview_type, response_text):
     return None
 
 
+def _parse_json_lenient(raw_text):
+    """Parse JSON returned by LLMs even if wrapped in markdown fences or containing unescaped newlines."""
+    if not raw_text:
+        return None
+    cleaned = re.sub(r"```json\s*", "", raw_text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"```\s*", "", cleaned).strip()
+    match = re.search(r"\{[\s\S]*\}", cleaned)
+    if not match:
+        return None
+    candidate = match.group(0)
+    try:
+        return json.loads(candidate, strict=False)
+    except Exception:
+        # Remove raw control characters inside JSON strings and retry
+        sanitized = re.sub(r"[\x00-\x1f]+", " ", candidate)
+        return json.loads(sanitized, strict=False)
+
+
+def _grade_via_local_ollama(prompt, timeout_sec=18):
+    """Local Ollama fallback for interview grading when Gemini fails or hits quota."""
+    import urllib.request
+    ollama_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+    model_name = os.getenv("LOCAL_RAG_MODEL", "qwen2.5:1.5b")
+    payload = json.dumps({
+        "model": model_name,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+        "keep_alive": "15m",
+        "options": {"temperature": 0.1, "num_ctx": 1536, "num_predict": 280},
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{ollama_url}/api/chat",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        return (data.get("message") or {}).get("content", "")
+
+
+def _calibrate_interview_grade(question, response_text, result, adaptive_fallback, interview_type):
+    """Enforce realistic scoring bounds so tiny fragments or non-answers never receive inflated scores."""
+    text = (response_text or "").strip()
+    words = re.findall(r"\b[a-zA-Z0-9']+\b", text.lower())
+    word_count = len(words)
+
+    non_answer_phrases = (
+        "i don't know", "dont know", "do not know", "no idea", "not sure",
+        "skip this", "pass", "nothing", "can't answer", "cannot answer",
+    )
+    is_explicit_non_answer = word_count <= 14 and any(p in text.lower() for p in non_answer_phrases)
+
+    tech = int(result.get("technical_score", result.get("score", 50)))
+    eng = int(result.get("english_score", max(40, tech)))
+    fl = int(result.get("fluency_score", max(35, eng)))
+
+    if is_explicit_non_answer:
+        tech = min(tech, 10)
+        eng = min(eng, 35)
+        fl = min(fl, 25)
+        strengths = ["Honest acknowledgment of unfamiliarity with this topic."]
+        improvements = [
+            "Review the fundamentals of this question and practice structuring an approach step-by-step.",
+            "Even if unsure, explain how you would investigate or narrow down the problem.",
+        ]
+    elif word_count < 12:
+        # Fragment / cut-off voice transcript (e.g. 8 words like "Starting where I use the red piece pipelines")
+        tech = max(5, min(tech, 22))
+        eng = max(18, min(eng, 44))
+        fl = max(12, min(fl, 34))
+        strengths = [
+            f"Attempted to start responding ({word_count} words captured), but the answer was too short to evaluate conceptual depth."
+        ]
+        improvements = [
+            f"Your response only captured {word_count} words ('{text[:65]}'). Speak a full 3-5 sentence explanation instead of a short fragment.",
+            "Include concrete technical details, system components, or a clear STAR example (Situation, Task, Action, Result).",
+        ]
+    elif word_count < 24:
+        tech = max(15, min(tech, 52))
+        eng = max(30, min(eng, 68))
+        fl = max(25, min(fl, 62))
+        strengths = result.get("strengths") or ["Provided a brief initial response touching on the topic."]
+        improvements = result.get("improvements") or [
+            "Expand your answer beyond a single short sentence with architecture details, trade-offs, and metrics.",
+            "Structure your explanation clearly with concrete examples.",
+        ]
+    else:
+        tech = max(15, min(96, tech))
+        eng = max(25, min(96, eng))
+        fl = max(25, min(96, fl))
+        strengths = result.get("strengths") or ["Demonstrated clear communication addressing the prompt."]
+        improvements = result.get("improvements") or ["Consider discussing production edge cases and measurable trade-offs."]
+
+    weighted = round(tech * 0.70 + eng * 0.20 + fl * 0.10)
+    return {
+        "score": weighted,
+        "technical_score": tech,
+        "english_score": eng,
+        "fluency_score": fl,
+        "strengths": strengths,
+        "improvements": improvements,
+        "adaptive_next_question": result.get("adaptive_next_question") or adaptive_fallback,
+        "interview_type": interview_type,
+    }
+
+
 def grade_interview_response(question, response, mode="voice", question_idx=0, interview_type="technical"):
     text = (response or "").strip()
 
@@ -1452,8 +1635,8 @@ def grade_interview_response(question, response, mode="voice", question_idx=0, i
         "- 10% Fluency & Structure: Evaluate organization, bulleting, and structured articulation."
     )
 
-    prompt = f"""You are a professional human technical interviewer evaluating a candidate's response in a {interview_type.upper()} round.
-The candidate was asked the following question:
+    prompt = f"""You are a strict, honest human technical interviewer evaluating a candidate's response in a {interview_type.upper()} round.
+The candidate was asked:
 '{question}'
 
 Their response ({'Spoken Voice Recording Transcript' if is_voice else 'Written Answer'}):
@@ -1461,154 +1644,131 @@ Their response ({'Spoken Voice Recording Transcript' if is_voice else 'Written A
 
 {mode_guidance}
 
-Evaluate this response objectively into 3 distinct components (each on a 0-100 scale):
-1. 'technical_score' (0-100): 70% weight. How accurate, deep, and correct are their concepts, logic, and problem-solving?
-2. 'english_score' (0-100): 20% weight. How clear, understandable, and coherent is their English communication and technical vocabulary?
-3. 'fluency_score' (0-100): 10% weight. How smooth, structured, and confident is their articulation and flow?
+STRICT SCORING RUBRIC:
+- 0-25: Very short (< 12 words), incomplete fragment, garbled speech-to-text, off-topic, or "I don't know". Do NOT inflate scores for incomplete sentences!
+- 26-49: Brief/superficial answer (12-23 words) lacking real explanation or examples.
+- 50-69: Decent answer touching basic concepts, missing depth, architecture, or trade-offs.
+- 70-84: Strong, accurate explanation with clear concepts and practical examples.
+- 85-96: Exceptional, thorough engineering explanation with architecture, trade-offs, and metrics.
 
-Calculate the final weighted score as:
-overall_score = round(technical_score * 0.70 + english_score * 0.20 + fluency_score * 0.10)
-
-Also provide:
-- A short list of strengths (1-2 bullet points highlighting strong concepts or clear communication).
-- A short list of suggested improvements (1-2 bullet points offering actionable advice).
-- An 'adaptive_next_question' (string): A natural, intelligent follow-up question for step {question_idx + 1} that builds directly on what they just said:
-  * If this was step 0 (intro): Ask to explain their best / flagship project from their CV, referencing any projects/tech they mentioned.
-  * If this was step 1 (project): Ask in which specific part of that project they encountered the biggest technical problem/hurdle and how they solved it.
-  * If this was step 2 (problem/hurdle): Ask a deeper technical question about their stack, DB queries, API latency, or concurrency regarding that problem.
-  * For other steps: A natural technical depth follow-up.
-
-Return a valid JSON object with keys:
-- 'score' (integer 0-100, weighted overall)
+Return ONLY a valid single-line JSON object (no newlines inside string values, no markdown fences) with keys:
 - 'technical_score' (integer 0-100)
 - 'english_score' (integer 0-100)
 - 'fluency_score' (integer 0-100)
-- 'strengths' (array of strings)
-- 'improvements' (array of strings)
-- 'adaptive_next_question' (string)
-
-Do not use markdown backticks."""
+- 'score' (integer 0-100, equal to round(technical_score * 0.70 + english_score * 0.20 + fluency_score * 0.10))
+- 'strengths' (array of 1-2 honest bullet strings)
+- 'improvements' (array of 1-2 actionable bullet strings)
+- 'adaptive_next_question' (string follow-up for step {question_idx + 1})"""
 
     adaptive_fallback = generate_adaptive_follow_up(question_idx, interview_type, text)
 
+    # 1. Try Gemini / Cloud LLM with lenient JSON parsing
     try:
         raw_response = _generate_with_model_fallback(prompt, timeout_sec=12)
-        match = re.search(r"\{[\s\S]*\}", raw_response)
-        if match:
-            result = json.loads(match.group(0))
-            if isinstance(result, dict) and ("score" in result or "technical_score" in result):
-                tech = int(result.get("technical_score", result.get("score", 70)))
-                eng = int(result.get("english_score", max(50, tech)))
-                fl = int(result.get("fluency_score", max(60, eng)))
-                tech = max(15, min(98, tech))
-                eng = max(20, min(98, eng))
-                fl = max(20, min(98, fl))
-                weighted = round(tech * 0.70 + eng * 0.20 + fl * 0.10)
-                result["score"] = weighted
-                result["technical_score"] = tech
-                result["english_score"] = eng
-                result["fluency_score"] = fl
-                if "strengths" not in result or not result["strengths"]:
-                    result["strengths"] = ["Demonstrated clear communication addressing the core prompt"]
-                if "improvements" not in result or not result["improvements"]:
-                    result["improvements"] = ["Consider detailing architectural trade-offs and edge-case handling"]
-                if "adaptive_next_question" not in result or not result["adaptive_next_question"]:
-                    result["adaptive_next_question"] = adaptive_fallback
-                result["interview_type"] = interview_type
-                return result
+        result = _parse_json_lenient(raw_response)
+        if isinstance(result, dict) and ("score" in result or "technical_score" in result):
+            return _calibrate_interview_grade(question, text, result, adaptive_fallback, interview_type)
     except Exception as e:
-        print(f"Error grading response via AI models: {e}")
+        print(f"Error grading response via cloud AI models: {e}")
 
-    # Advanced semantic NLP evaluation fallback (dynamically scores each question uniquely)
+    # 2. Try Local Ollama LLM before deterministic fallback
+    try:
+        raw_local = _grade_via_local_ollama(prompt, timeout_sec=18)
+        result = _parse_json_lenient(raw_local)
+        if isinstance(result, dict) and ("score" in result or "technical_score" in result):
+            return _calibrate_interview_grade(question, text, result, adaptive_fallback, interview_type)
+    except Exception as e:
+        print(f"Error grading response via local Ollama fallback: {e}")
+
+    # 3. Calibrated deterministic NLP evaluation fallback (if both cloud & local LLMs unavailable)
     import hashlib
     words = re.findall(r'\b[a-zA-Z]{2,}\b', text.lower())
-    q_words = set(re.findall(r'\b[a-zA-Z]{3,}\b', question.lower()))
-    stopwords = {"the", "and", "for", "with", "that", "this", "from", "have", "what", "how", "why", "when", "where", "can", "you", "tell", "about", "your", "are", "was", "were", "been"}
+    q_words = set(re.findall(r'\b[a-zA-Z]{4,}\b', question.lower()))
+    stopwords = {
+        "the", "and", "for", "with", "that", "this", "from", "have", "what", "how", "why",
+        "when", "where", "can", "you", "tell", "about", "your", "are", "was", "were", "been",
+        "walk", "through", "hands", "most", "using", "could", "would", "please", "highlight",
+        "describe", "explain", "important", "specific", "related", "between", "into",
+    }
     meaningful_q_words = q_words - stopwords
 
     word_count = len(words)
     unique_words = len(set(words))
     lexical_diversity = (unique_words / max(1, word_count))
 
-    # Calculate question topic alignment
-    matched_q_words = [w for w in words if w in meaningful_q_words]
+    matched_q_words = [w for w in set(words) if w in meaningful_q_words]
     alignment_ratio = len(matched_q_words) / max(1, len(meaningful_q_words))
 
-    # Detect technical and analytical vocabulary
     tech_lexicon = {
-        "architecture", "algorithm", "database", "index", "cache", "latency", "throughput", "concurrency",
-        "deadlock", "distributed", "scalability", "complexity", "optimization", "pipeline", "interface",
-        "abstraction", "polymorphism", "encapsulation", "inheritance", "asynchronous", "synchronous",
-        "thread", "process", "memory", "buffer", "pointer", "reference", "stack", "queue", "tree", "graph",
-        "hash", "query", "transaction", "acid", "sharding", "replica", "microservice", "monolith", "api",
-        "rest", "graphql", "grpc", "container", "docker", "kubernetes", "testing", "unit", "integration",
-        "benchmark", "profiling", "refactoring", "tradeoff", "agile", "scrum", "sprint", "deadline", "conflict"
+        "architecture", "algorithm", "algorithms", "database", "index", "indexing", "cache", "caching",
+        "latency", "throughput", "concurrency", "deadlock", "distributed", "scalability", "complexity",
+        "optimization", "pipeline", "pipelines", "interface", "abstraction", "polymorphism", "encapsulation",
+        "inheritance", "asynchronous", "synchronous", "thread", "process", "memory", "hash", "query",
+        "transaction", "acid", "sharding", "replica", "microservice", "microservices", "api", "rest",
+        "graphql", "grpc", "docker", "kubernetes", "testing", "benchmark", "profiling", "tradeoff",
+        "machine", "learning", "neural", "transformer", "attention", "gradient", "overfitting",
+        "regularization", "precision", "recall", "embeddings", "vector", "faiss", "rag", "llm",
+        "whisper", "ffmpeg", "fastapi", "django", "react", "python", "sql", "postgresql", "mongodb",
+        "deployment", "monitoring", "ci", "cd", "agile", "scrum", "deadline", "conflict", "feedback",
     }
     found_tech_terms = [w for w in set(words) if w in tech_lexicon]
 
-    # Calculate deterministic seed from question and answer for organic score distribution
     hash_val = int(hashlib.md5(f"{question}::{text}".encode()).hexdigest(), 16)
-    score_variance = (hash_val % 9) - 4  # -4 to +4 organic variance
+    score_variance = (hash_val % 7) - 3  # -3 to +3
 
-    if word_count < 6:
-        base_tech = 32 + min(12, len(found_tech_terms) * 6)
-        base_eng = 48 + min(10, unique_words * 2)
-        base_fl = 42 + min(10, word_count * 2)
-        strengths = ["Candidate provided a concise initial response"]
-        improvements = [f"Substantially elaborate on concepts related to '{list(meaningful_q_words)[:2]}'", "Provide concrete technical examples and step-by-step logic"]
-    elif word_count < 22:
-        base_tech = 58 + int(alignment_ratio * 18) + min(14, len(found_tech_terms) * 4)
-        base_eng = 66 + int(lexical_diversity * 16)
-        base_fl = 64 + min(14, int(word_count * 0.7))
+    if word_count < 12:
+        base_tech = 14 + min(8, len(found_tech_terms) * 4) + int(alignment_ratio * 8)
+        base_eng = 30 + min(12, unique_words)
+        base_fl = 22 + min(10, word_count)
+        strengths = [f"Briefly mentioned {', '.join(found_tech_terms[:2])}" if found_tech_terms else "Brief initial attempt captured."]
+        improvements = [
+            f"Only {word_count} words were captured. Provide a complete 3-5 sentence explanation instead of a short fragment.",
+            "Include core technical concepts, architecture steps, and measurable outcomes.",
+        ]
+    elif word_count < 24:
+        base_tech = 36 + int(alignment_ratio * 14) + min(12, len(found_tech_terms) * 4)
+        base_eng = 52 + int(lexical_diversity * 14)
+        base_fl = 48 + min(14, int(word_count * 0.6))
         strengths = [
-            f"Directly addressed the question context regarding {', '.join(list(meaningful_q_words)[:2]) if meaningful_q_words else 'the core topic'}",
-            f"Clear articulation of basic operational concepts"
+            f"Touched on {', '.join(found_tech_terms[:3])}" if found_tech_terms else "Provided a concise introductory point.",
         ]
         improvements = [
-            "Deepen the response with underlying internal mechanics or system trade-offs",
-            "Structure the response using the STAR technique (Situation, Task, Action, Result)"
+            "Deepen your explanation with internal mechanics, trade-offs, and concrete examples.",
+            "Aim for a structured 40+ word answer covering Problem → Approach → Result.",
         ]
     elif word_count < 65:
-        base_tech = 74 + int(alignment_ratio * 14) + min(12, len(found_tech_terms) * 3)
-        base_eng = 76 + int(lexical_diversity * 14)
-        base_fl = 75 + min(12, len(found_tech_terms) * 2)
+        base_tech = 66 + int(alignment_ratio * 14) + min(14, len(found_tech_terms) * 3)
+        base_eng = 72 + int(lexical_diversity * 14)
+        base_fl = 70 + min(14, len(found_tech_terms) * 2)
         strengths = [
-            f"Strong technical communication demonstrating familiarity with {', '.join(found_tech_terms[:3]) if found_tech_terms else 'key concepts'}",
-            "Cohesive explanation with sound logical progression"
+            f"Solid explanation referencing {', '.join(found_tech_terms[:3])}" if found_tech_terms else "Cohesive explanation addressing the core question.",
+            "Clear flow and structured communication.",
         ]
         improvements = [
-            "Consider discussing production-level edge cases or failure recovery mechanisms",
-            "Mention measurable benchmarks or quantitative performance impacts"
+            "Discuss edge cases, failure recovery, or quantitative performance metrics.",
+            "Highlight architectural trade-offs and why alternatives were not chosen.",
         ]
     else:
-        base_tech = 82 + int(alignment_ratio * 10) + min(10, len(found_tech_terms) * 2)
-        base_eng = 83 + int(lexical_diversity * 12)
-        base_fl = 81 + min(10, len(found_tech_terms) * 2)
+        base_tech = 78 + int(alignment_ratio * 10) + min(12, len(found_tech_terms) * 2)
+        base_eng = 80 + int(lexical_diversity * 12)
+        base_fl = 78 + min(12, len(found_tech_terms) * 2)
         strengths = [
-            f"Comprehensive, in-depth technical analysis incorporating domain terms ({', '.join(found_tech_terms[:4]) if found_tech_terms else 'in-depth terminology'})",
-            "Outstanding clarity and structured engineering perspective"
+            f"Detailed, thorough analysis covering {', '.join(found_tech_terms[:4])}" if found_tech_terms else "Comprehensive and structured engineering response.",
+            "Strong depth, clarity, and domain vocabulary.",
         ]
         improvements = [
-            "Highlight specific monitoring, observability, and telemetry practices",
-            "Discuss long-term maintainability or migration trade-offs"
+            "Summarize monitoring/observability metrics or deployment trade-offs concisely.",
+            "Include measurable impact numbers where applicable.",
         ]
 
-    # Apply variance and clamp cleanly
-    tech_score = max(25, min(96, base_tech + score_variance))
-    eng_score = max(35, min(95, base_eng + ((hash_val >> 4) % 7 - 3)))
-    fluency_score = max(30, min(95, base_fl + ((hash_val >> 8) % 7 - 3)))
-    final_score = round(tech_score * 0.70 + eng_score * 0.20 + fluency_score * 0.10)
-
-    return {
-        "score": final_score,
-        "technical_score": tech_score,
-        "english_score": eng_score,
-        "fluency_score": fluency_score,
+    raw_result = {
+        "technical_score": base_tech + score_variance,
+        "english_score": base_eng + ((hash_val >> 4) % 5 - 2),
+        "fluency_score": base_fl + ((hash_val >> 8) % 5 - 2),
         "strengths": strengths,
         "improvements": improvements,
-        "adaptive_next_question": adaptive_fallback,
-        "interview_type": interview_type
     }
+    return _calibrate_interview_grade(question, text, raw_result, adaptive_fallback, interview_type)
 
 
 def generate_career_roadmap(resume_text, target_role, job_description=""):

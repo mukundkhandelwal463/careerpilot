@@ -50,6 +50,7 @@ import { sql50Data } from '../data/sql50Data.js';
 import LeetCodeWorkspace from '../Components/LeetCodeWorkspace.jsx';
 import { DEFAULT_PROBLEMS } from './OnlineCompiler.jsx';
 import { getProblemDetails } from '../data/dsaProblemCatalog.js';
+import NotesRagTab from '../Components/NotesRagTab.jsx';
 import '../css/style.css';
 
 const dsaSheetData = [
@@ -1056,6 +1057,7 @@ const Preparation = () => {
   const [currentQuestionIdx, setCurrentQuestionIdx] = useState(0);
   const [userAnswer, setUserAnswer] = useState('');
   const [interviewType, setInterviewType] = useState('technical'); // 'technical' or 'hr'
+  const [interviewTopic, setInterviewTopic] = useState('');
   const [interviewMode, setInterviewMode] = useState('voice'); // 100% Voice Interview
   const [isListening, setIsListening] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
@@ -2076,6 +2078,42 @@ const Preparation = () => {
     }
   };
 
+  const startTopicInterview = async (chosenTopic = null) => {
+    const topicToUse = (typeof chosenTopic === 'string' ? chosenTopic : interviewTopic).trim();
+    if (!topicToUse) {
+      showAlert('Topic Required', 'Please enter a topic name (e.g., AI ML Interview, React Frontend, System Design).');
+      return;
+    }
+    setInterviewTopic(topicToUse);
+    setIsParsing(true);
+    try {
+      const res = await fetch('/api/interview/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          topic: topicToUse,
+          interview_type: interviewType,
+        }),
+      });
+      const data = await res.json();
+      if (data.success && data.questions) {
+        setQuestions(data.questions);
+        setInterviewStarted(true);
+        setCurrentQuestionIdx(0);
+        setQuestionScores([]);
+        setInterviewCompleted(false);
+        setInterviewFeedback(null);
+      } else {
+        showAlert('Error', data.error || "Failed to start topic interview.");
+      }
+    } catch (err) {
+      console.error(err);
+      showAlert('Error', "An error occurred starting the topic interview.");
+    } finally {
+      setIsParsing(false);
+    }
+  };
+
   const submitAnswer = async (forcedAnswer) => {
     const textToSubmit = (typeof forcedAnswer === 'string' ? forcedAnswer : userAnswer).trim();
     if (!textToSubmit) {
@@ -2438,6 +2476,7 @@ const Preparation = () => {
     { id: 'tracker', label: 'Task Tracker', icon: <CheckSquare className="size-5" /> },
     { id: 'cse', label: 'CSE Special', icon: <GraduationCap className="size-5" /> },
     { id: 'mocktest', label: 'Mock Test', icon: <ClipboardList className="size-5" /> },
+    { id: 'notesrag', label: 'Study Notes', icon: <BookOpen className="size-5" /> },
     { id: 'results', label: 'Results', icon: <Award className="size-5" /> },
   ];
 
@@ -3045,8 +3084,80 @@ const Preparation = () => {
                           </span>
                         </div>
 
+                        {/* TOPIC-BASED INTERVIEW CARD */}
+                        <div style={{
+                          border: '1.5px solid #cbd5e1',
+                          borderRadius: '16px',
+                          padding: '20px 22px',
+                          background: 'rgba(248, 250, 252, 0.85)',
+                          marginBottom: '18px'
+                        }}>
+                          <label style={{ display: 'block', fontSize: '0.84rem', fontWeight: 800, color: '#0f172a', marginBottom: '6px' }}>
+                            Or Practice by Topic Name (No CV Needed)
+                          </label>
+                          <p style={{ margin: '0 0 12px 0', fontSize: '0.79rem', color: '#64748b' }}>
+                            Type any topic or domain (e.g., <strong>AI ML Interview</strong>, <strong>React Frontend</strong>, <strong>DBMS & SQL</strong>, <strong>System Design</strong>) to generate focused questions.
+                          </p>
+                          <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '12px' }}>
+                            <input
+                              type="text"
+                              value={interviewTopic}
+                              onChange={(e) => setInterviewTopic(e.target.value)}
+                              onKeyDown={(e) => { if (e.key === 'Enter') startTopicInterview(); }}
+                              placeholder="Enter topic (e.g. AI ML Interview, Python Backend, System Design)..."
+                              style={{
+                                flex: 1,
+                                minWidth: '240px',
+                                padding: '11px 14px',
+                                borderRadius: '12px',
+                                border: '1.5px solid #cbd5e1',
+                                fontSize: '0.86rem',
+                                background: '#ffffff',
+                                outline: 'none'
+                              }}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => startTopicInterview()}
+                              disabled={!interviewTopic.trim()}
+                              className="btn btn-primary"
+                              style={{
+                                padding: '11px 20px',
+                                borderRadius: '12px',
+                                fontWeight: 700,
+                                fontSize: '0.84rem',
+                                opacity: interviewTopic.trim() ? 1 : 0.6,
+                                cursor: interviewTopic.trim() ? 'pointer' : 'not-allowed'
+                              }}
+                            >
+                              Start Topic Interview ➔
+                            </button>
+                          </div>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                            {['AI ML Interview', 'Data Science & NLP', 'React & Frontend', 'Python & Django', 'System Design', 'DevOps & Cloud'].map((preset) => (
+                              <button
+                                key={preset}
+                                type="button"
+                                onClick={() => startTopicInterview(preset)}
+                                style={{
+                                  padding: '5px 11px',
+                                  borderRadius: '999px',
+                                  border: '1px solid #cbd5e1',
+                                  background: '#ffffff',
+                                  color: '#334155',
+                                  fontSize: '0.75rem',
+                                  fontWeight: 700,
+                                  cursor: 'pointer'
+                                }}
+                              >
+                                {preset}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
                         <div style={{ textAlign: 'center' }}>
-                          <span style={{ display: 'block', color: 'var(--muted)', fontSize: '0.8rem', margin: '14px 0' }}>— OR —</span>
+                          <span style={{ display: 'block', color: 'var(--muted)', fontSize: '0.8rem', margin: '10px 0' }}>— OR —</span>
                           <button
                             onClick={startFallbackInterview}
                             className="btn btn-secondary"
@@ -5881,7 +5992,12 @@ const Preparation = () => {
               </div>
             )}
 
-            {/* 6. RESULTS TAB */}
+            {/* 6. NOTES RAG & SUMMARIZER TAB */}
+            {activeTab === 'notesrag' && (
+              <NotesRagTab user={user} />
+            )}
+
+            {/* 7. RESULTS TAB */}
             {activeTab === 'results' && (
               <div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '14px' }}>
